@@ -7,153 +7,6 @@ import torch.nn.functional as F
 from ultralytics.nn.modules.conv import Conv
 from ultralytics.nn.modules.block import C3k, C3k2
 
-class DDM(nn.Module):
-    """Chunk -> [GConv3x3 s2 -> Conv1x1 -> (MaxPool1x3 + MaxPool3x1)] || [Conv3x3 s2] -> concat -> Conv1x1."""
-
-    def __init__(self, c1, c2, g=4):
-        super().__init__()
-        self.ca = c1 // 2
-        self.cb = c1 - self.ca
-        c_ = c2 // 2
-        ga = math.gcd(self.ca, g)  # đảm bảo chia hết
-        # nhánh 1
-        self.gconv = Conv(self.ca, self.ca, 3, 2, g=ga)
-        self.pw = Conv(self.ca, c_, 1, 1)
-        self.mp_h = nn.MaxPool2d((1, 3), stride=1, padding=(0, 1))
-        self.mp_v = nn.MaxPool2d((3, 1), stride=1, padding=(1, 0))
-        # nhánh 2
-        self.conv = Conv(self.cb, c_, 3, 2)
-        # fuse
-        self.fuse = Conv(2 * c_, c2, 1, 1)
-
-    def forward(self, x):
-        a, b = x.split([self.ca, self.cb], dim=1)
-        a = self.pw(self.gconv(a))
-        a = self.mp_h(a) + self.mp_v(a)
-        b = self.conv(b)
-        return self.fuse(torch.cat((a, b), 1))
-
-class FDM(nn.Module):
-    def __init__(self, c1, c2, p=2, r=4, eps=1e-6):
-        super().__init__()
-
-        self.eps = eps
-        self.dwt = HaarDWT()
-        self.avg = nn.AvgPool2d(p, 1, p // 2, count_include_pad=False)
-        self.max = nn.MaxPool2d(p, 1, p // 2)
-
-        cm = max(c1 // r, 4)
-        self.spatial = nn.Sequential(Conv(6, cm, 1), Conv(cm, cm, 3), nn.Conv2d(cm, 3, 1))
-        hidden = max((c1 + 4) // 4, 8)
-
-        self.mlp = nn.Sequential(nn.Linear(c1 + 4, hidden), nn.SiLU(), nn.Linear(hidden, 3))
-
-        self.alpha = nn.Parameter(torch.zeros(1))
-
-        self.proj = Conv(4 * c1, c2, 1, 1)
-
-        nn.init.zeros_(self.spatial[-1].weight)
-        nn.init.zeros_(self.spatial[-1].bias)
-
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
-
-    def _rms_map(self, x):
-        return torch.sqrt(
-            x.float().pow(2).mean(dim=1, keepdim=True)
-            + self.eps
-        ).to(dtype=x.dtype)
-
-    def forward(self, x):
-
-        ll, lh, hl, hh = self.dwt(x)
-        rms = self._rms_map(ll)
-        energy_lh = self._rms_map(lh)
-        energy_hh = self._rms_map(hh)
-        energy_hl = self._rms_map(hl)
-
-        spatial_input = torch.cat([self.avg(rms), self.max(rms), rms, energy_lh, energy_hh, energy_hl], dim=1)
-
-        sp = self.spatial(spatial_input)
-        ll_global = torch.sqrt(
-            ll.float().pow(2).mean(dim=(2, 3)) + self.eps
-        ).to(dtype=ll.dtype)
-        g = torch.cat([rms.mean((2, 3)), ll_global, energy_lh.mean((2, 3)), energy_hh.mean((2, 3)), energy_hl.mean((2, 3))], dim=1)
-        g = self.mlp(g) * torch.sigmoid(self.alpha)
-        logits = sp + g[:, :, None, None]
-        beta = 2.0 * torch.sigmoid(logits)
-        beta_lh, beta_hh, beta_hl = beta.chunk(3, dim=1)
-        fused = torch.cat([ll, lh * beta_lh, hh * beta_hh, hl * beta_hl], dim=1)
-        return self.proj(fused)
-
-
-
-class FEM(nn.Module):
-    def __init__(self, c1, c2=None, r=4, k=1):
-        super().__init__()
-
-        c2 = c1 if c2 is None else c2
-        cr = max(c1 // r, 1)
-    
-        self.b1 = nn.Sequential(
-            Conv(c1, cr, 1),
-            Conv(cr, cr, k=(3, 1), s=1, p=(1, 0), g=cr),
-            Conv(cr, cr, k=(1, 3), s=1, p=(0, 1), g=cr),
-        )
-
-        self.b2 = nn.Sequential(
-            Conv(c1, cr, 1),
-            Conv(cr, cr, k=3, s=1, g=cr)
-        )
-
-        self.b3 = nn.Sequential(
-            Conv(c1, cr, 1),
-            Conv(cr, cr, k=3, s=1, d=3, g=cr)
-        )
-
-        self.b4 = Conv(c1, cr, 1)
-
-        self.fuse = Conv(4 * cr, c1, 1)
-
-        self.skip = (
-            nn.Identity()
-            if int(4 * cr) == c1
-            else Conv(4 * cr, c1, 1)
-        )
-        if k % 2 == 0:
-            raise ValueError("Attention kernel k must be odd.")
-
-        self.att = nn.Conv2d(2, c1, kernel_size=3, padding=1, bias=True)
-
-        self.out = (
-            nn.Identity()
-            if c2 == c1
-            else Conv(c1, c2, 1)
-        )
-
-        nn.init.zeros_(self.att.weight)
-        nn.init.zeros_(self.att.bias)
-
-    def forward(self, x):
-
-        y1 = self.b1(x)
-        y2 = self.b2(x)
-        y3 = self.b3(x)
-        y4 = self.b4(x)
-
-        feature = torch.cat([y1, y2, y3, y4], dim=1)
-        z = self.fuse(feature)
-        avg = z.mean(dim=1, keepdim=True)
-        max_ = z.amax(dim=1, keepdim=True)
-        s = torch.cat([avg, max_], dim=1)
-        logits = self.att(s)
-        attention = torch.sigmoid(logits)
-
-        feature = self.skip(feature)
-
-        y = feature * attention + feature
-
-        return self.out(y)
 
 class HaarDWT(nn.Module):
     """2D Haar DWT with replicate padding for odd dimensions."""
@@ -206,264 +59,123 @@ class HaarIDWT(nn.Module):
         return x
 
 
-class WaveletAttentionReconstruction(nn.Module):
-    def __init__(self, c1, reduction=16):
+class CBCAS(nn.Module):
+    def __init__(self, c1, c2, e=0.5, ls=0.5, lc=0.5):
+        super().__init__()
+        h = max(8, int(c2 * e))
+        self.ls, self.lc = ls, lc
+
+        self.proj = nn.ModuleList([Conv(c1, h) for _ in range(4)])
+        self.direction = nn.Sequential(
+            Conv(h, h, (3, 1), g=h), Conv(h, h, (1, 3), g=h))
+        self.d2, self.d3 = Conv(h, h, 3, g=h, d=2), Conv(h, h, 3, g=h, d=3)
+
+        self.boundary = Conv(3*h, h)
+        self.context = Conv(3*h, h)
+
+        self.s_b, self.s_c = nn.Conv2d(1, 1, 3, padding=1), nn.Conv2d(2, 1, 3, padding=1)
+        self.norm, self.channel = nn.LayerNorm(h), nn.Conv1d(2, 2, 3, padding=1)
+
+        self.fuse = Conv(2*h, c2)
+        self.skip = nn.Identity() if c1 == c2 else Conv(c1, c2, act=False)
+        self.gamma = nn.Parameter(torch.tensor(0.1))
+
+        sx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]).view(1, 1, 3, 3)
+        self.register_buffer("sx", sx)
+        self.register_buffer("sy", sx.transpose(-1, -2).contiguous())
+
+    def forward(self, x):
+        xd, x2, x3, xi = [p(x) for p in self.proj]
+        fd = self.direction(xd)
+
+        c = xd.shape[1]
+        gx = F.conv2d(xd, self.sx.to(xd.dtype).expand(c, 1, 3, 3), padding=1, groups=c)
+        gy = F.conv2d(xd, self.sy.to(xd.dtype).expand(c, 1, 3, 3), padding=1, groups=c)
+        edge = torch.sqrt(gx.square() + gy.square() + 1e-6)
+
+        fb = self.boundary(torch.cat((fd, gx.abs(), gy.abs()), 1))
+        fc = self.context(torch.cat((self.d2(x2), self.d3(x3), xi), 1))
+
+        sb, sc = torch.softmax(torch.cat((
+            self.s_b(edge.mean(1, keepdim=True)), self.s_c(torch.cat((fc.mean(1, keepdim=True), fc.amax(1, keepdim=True)), 1))), 1), 1).chunk(2, 1)
+
+        zb = (edge * sb).sum((2, 3)) / (sb.sum((2, 3)) + 1e-6)
+        zc = fc.mean((2, 3))
+        ab, ac = torch.softmax(
+            self.channel(self.norm(torch.stack((zb, zc), 1))), 1
+        ).unbind(1)
+        ab, ac = ab[:, :, None, None], ac[:, :, None, None]
+
+        # gb = (1 + self.ls * (2*sb - 1)) * (1 + self.lc * (2*ab - 1))
+        # gc = (1 + self.ls * (2*sc - 1)) * (1 + self.lc * (2*ac - 1))
+        fb = fb * sb * ab
+        fc = fc * sc * ac
+
+        y = self.fuse(torch.cat((fb, fc), 1))
+        return self.skip(x) + self.gamma * y
+class WaveletDownsample(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels=None,
+        alpha=0.5,
+        learnable_alpha=True,
+        ll_scale=0.1,
+        use_act=True,
+    ):
         super().__init__()
 
+        out_channels = out_channels or in_channels * 2
         self.dwt = HaarDWT()
-        self.idwt = HaarIDWT()
+        self.learnable_alpha = learnable_alpha
 
-        self.ll_refine = nn.Sequential(
-            nn.Conv2d(c1, c1, 1, bias=False),
-            nn.BatchNorm2d(c1),
-            nn.SiLU(inplace=True),
+        if learnable_alpha:
+            a = torch.tensor(float(alpha)).clamp(1e-4, 1 - 1e-4)
+            self.alpha_logit = nn.Parameter(torch.logit(a))
+        else:
+            self.register_buffer("alpha", torch.tensor(float(alpha)))
 
-            nn.Conv2d(c1, c1, 3, padding=1, bias=True)
-        )
+        self.ll_scale = nn.Parameter(torch.tensor(float(ll_scale)))
 
-        # ----------------------------------
-        # 2. High-frequency feature refinement
-        # LH + HL + HH = 3C channels
-        # ----------------------------------
-        self.hf_refine = nn.Sequential(
+        self.ll_dwconv = nn.Sequential(
             nn.Conv2d(
-                3 * c1,
-                3 * c1,
-                3,
-                padding=1,
-                groups=3 * c1,
-                bias=False
+                in_channels, in_channels,
+                3, padding=1, groups=in_channels, bias=False
             ),
-            nn.BatchNorm2d(3 * c1),
-            nn.SiLU(inplace=True),
-
-            nn.Conv2d(3 * c1, 3 * c1, 1, bias=True)
+            nn.BatchNorm2d(in_channels),
         )
 
-        # ----------------------------------
-        # 3. Joint spatial attention generator
-        # Input: 4 descriptors
-        # Output: 2 attention logits
-        # ----------------------------------
-        hidden = max(c1 // reduction, 8)
+        layers = [
+            nn.Conv2d(in_channels * 4, out_channels, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+        ]
 
-        self.attention = nn.Sequential(
-            nn.Conv2d(4, hidden, 3, padding=1, bias=True),
-            nn.ReLU(inplace=True),
+        if use_act:
+            layers.append(nn.SiLU(inplace=True))
 
-            nn.Conv2d(hidden, 2, 1, bias=True)
-        )
+        self.proj = nn.Sequential(*layers)
 
-    @staticmethod
-    def _spatial_descriptor(x):
-        magnitude = x.abs()
+    def forward(self, x):
+        h, w = x.shape[-2:]
 
-        avg = magnitude.mean(dim=1, keepdim=True)
-        max_ = magnitude.amax(dim=1, keepdim=True)
+        if h % 2 or w % 2:
+            x = F.pad(
+                x,
+                (0, w % 2, 0, h % 2),
+                mode="replicate"
+            )
 
-        return torch.cat([avg, max_], dim=1)
-
-    def forward(self, x, return_attention=False):
-
-        original_size = x.shape[-2:]
         ll, lh, hl, hh = self.dwt(x)
 
-        ll_e = ll + self.ll_refine(ll)
+        ll = ll + self.ll_scale * self.ll_dwconv(ll)
 
-        hf = torch.cat([lh, hl, hh], dim=1)
-        hf_e = hf + self.hf_refine(hf)
-
-        lh_e, hl_e, hh_e = hf_e.chunk(3, dim=1)
-
-        d_ll = self._spatial_descriptor(ll_e)
-        d_hf = self._spatial_descriptor(hf_e)
-
-        descriptors = torch.cat([d_ll, d_hf], dim=1)
-
-        logits = self.attention(descriptors)
-
-        logit_ll = logits[:, 0:1, :, :]
-        logit_hf = logits[:, 1:2, :, :]
-
-        gain_ll = 2.0 * torch.sigmoid(logit_ll)
-        gain_hf = 2.0 * torch.sigmoid(logit_hf)
-
-        ll_out = ll_e * gain_ll
-
-        lh_out = lh_e * gain_hf
-        hl_out = hl_e * gain_hf
-        hh_out = hh_e * gain_hf
-
-
-        y = self.idwt(
-            ll_out,
-            lh_out,
-            hl_out,
-            hh_out,
-            output_size=original_size
+        alpha = (
+            torch.sigmoid(self.alpha_logit)
+            if self.learnable_alpha else self.alpha
         )
 
-        if return_attention:
-            return y, {
-                "gain_ll": gain_ll,
-                "gain_hf": gain_hf
-            }
+        hh = hh * alpha.to(dtype=hh.dtype)
 
-        return y
+        out = torch.cat([ll, lh, hl, hh], dim=1)
 
-
-class WARConv(nn.Module):
-    def __init__(self, c1, c2):
-        super().__init__()
-
-        self.war = WaveletAttentionReconstruction(c1)
-
-        if c1 != c2:
-            self.proj = Conv(c1, c2, 1, 1)
-        else:
-            self.proj = nn.Sequential(
-                nn.BatchNorm2d(c1),
-                nn.SiLU(inplace=True)
-            )
-
-    def forward(self, x):
-        x = self.war(x)
-        return self.proj(x)
-
-class WAR_Bottleneck(nn.Module):
-    def __init__(
-        self,
-        c1,
-        c2,
-        shortcut=True,
-        g=1,
-        k=(3, 3),
-        e=0.5,
-    ):
-        super().__init__()
-
-        if g != 1:
-            raise ValueError(
-                "WAR_Bottleneck currently supports g=1 only."
-            )
-
-        if any(kernel != 3 for kernel in k):
-            raise ValueError(
-                "WAR_Bottleneck is designed to replace two 3x3 convolutions."
-            )
-
-        c_ = int(c2 * e)
-
-        self.cv1 = WARConv(c1, c_)
-
-        self.cv2 = WARConv(c_, c2)
-
-        self.add = shortcut and c1 == c2
-
-    def forward(self, x):
-
-        y = self.cv2(self.cv1(x))
-
-        return x + y if self.add else y
-    
-class C3k_WAR(C3k):
-
-    def __init__(
-        self,
-        c1,
-        c2,
-        n=1,
-        shortcut=True,
-        g=1,
-        e=0.5,
-        k=3,
-    ):
-        super().__init__(
-            c1=c1,
-            c2=c2,
-            n=n,
-            shortcut=shortcut,
-            g=g,
-            e=e,
-            k=k,
-        )
-
-        c_ = int(c2 * e)
-
-        self.m = nn.Sequential(
-            *[
-                WAR_Bottleneck(
-                    c1=c_,
-                    c2=c_,
-                    shortcut=shortcut,
-                    g=g,
-                    k=(3, 3),
-                    e=1.0,
-                )
-                for _ in range(n)
-            ]
-        )
-class C3k2_WAR(C3k2):
-
-    def __init__(
-        self,
-        c1,
-        c2,
-        n=1,
-        c3k=False,
-        e=0.5,
-        attn=False,
-        g=1,
-        shortcut=True,
-    ):
-
-        if attn:
-            raise NotImplementedError(
-                "C3k2_WAR does not implement PSABlock attention."
-            )
-
-        super().__init__(
-            c1=c1,
-            c2=c2,
-            n=n,
-            c3k=c3k,
-            e=e,
-            attn=False,
-            g=g,
-            shortcut=shortcut,
-        )
-
-        # Case 1: c3k=False
-        # Direct WAR_Bottleneck
-
-        if not c3k:
-
-            self.m = nn.ModuleList([
-                WAR_Bottleneck(
-                    c1=self.c,
-                    c2=self.c,
-                    shortcut=shortcut,
-                    g=g,
-                    k=(3, 3),
-                    e=1.0,
-                )
-                for _ in range(n)
-            ])
-
-        # Case 2: c3k=True
-        # C3k containing WAR_Bottleneck
-
-        else:
-
-            self.m = nn.ModuleList([
-                C3k_WAR(
-                    c1=self.c,
-                    c2=self.c,
-                    n=2,
-                    shortcut=shortcut,
-                    g=g,
-                    e=0.5,
-                    k=3,
-                )
-                for _ in range(n)
-            ])
+        return self.proj(out)
