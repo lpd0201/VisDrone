@@ -68,7 +68,7 @@ class CBCAS(nn.Module):
         self.proj = nn.ModuleList([Conv(c1, h) for _ in range(4)])
         self.direction = nn.Sequential(
             Conv(h, h, (3, 1), g=h), Conv(h, h, (1, 3), g=h))
-        self.d2, self.d3 = Conv(h, h, 3, g=h, d=2), Conv(h, h, 3, g=h, d=3)
+        self.d2, self.d3 = Conv(h, h, 3, g=h, d=3), Conv(h, h, 3, g=h, d=4)
 
         self.boundary = Conv(3*h, h)
         self.context = Conv(3*h, h)
@@ -140,7 +140,7 @@ class WaveletDownsample(nn.Module):
         self.ll_dwconv = nn.Sequential(
             nn.Conv2d(
                 in_channels, in_channels,
-                3, padding=1, groups=in_channels, bias=False
+                5, padding=2, groups=in_channels, bias=False
             ),
             nn.BatchNorm2d(in_channels),
         )
