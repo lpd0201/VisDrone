@@ -2005,7 +2005,7 @@ def parse_model(d, ch, verbose=True):
             SCDown,
             C2fCIB,
             A2C2f,
-            DDM, FEM, FDM, C3k2_WAR
+            CBCAS, WaveletDownsample,
         }
     )
     repeat_modules = frozenset(  # modules with 'repeat' arguments
