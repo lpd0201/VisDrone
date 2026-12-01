@@ -73,7 +73,7 @@ class CBCAS(nn.Module):
         self.boundary = Conv(3*h, h)
         self.context = Conv(3*h, h)
 
-        self.s_b, self.s_c = nn.Conv2d(1, 1, 3, padding=1), nn.Conv2d(2, 1, 3, padding=1)
+        self.s_b, self.s_c = nn.Conv2d(2, 1, 3, padding=1), nn.Conv2d(2, 1, 3, padding=1)
         self.norm, self.channel = nn.LayerNorm(h), nn.Conv1d(2, 2, 3, padding=1)
 
         self.fuse = Conv(2*h, c2)
