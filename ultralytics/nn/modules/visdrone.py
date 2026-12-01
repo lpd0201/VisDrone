@@ -60,7 +60,7 @@ class HaarIDWT(nn.Module):
 
 
 class CBCAS(nn.Module):
-    def __init__(self, c1, c2, e=0.5, ls=0.5, lc=0.5):
+    def __init__(self, c1, c2, e=0.75, ls=0.5, lc=0.5):
         super().__init__()
         h = max(8, int(c2 * e))
         self.ls, self.lc = ls, lc
@@ -68,8 +68,8 @@ class CBCAS(nn.Module):
         self.proj = nn.ModuleList([Conv(c1, h) for _ in range(4)])
         self.direction = nn.Sequential(
             Conv(h, h, (3, 1), g=h), Conv(h, h, (1, 3), g=h))
-        self.d2, self.d3 = Conv(h, h, 3, g=h, d=3), Conv(h, h, 3, g=h, d=4)
-
+        self.d2, self.d3 = Conv(h, h, 3, g=h, d=1), Conv(h, h, 3, g=h, d=2)
+        
         self.boundary = Conv(3*h, h)
         self.context = Conv(3*h, h)
 
@@ -78,7 +78,7 @@ class CBCAS(nn.Module):
 
         self.fuse = Conv(2*h, c2)
         self.skip = nn.Identity() if c1 == c2 else Conv(c1, c2, act=False)
-        self.gamma = nn.Parameter(torch.tensor(0.1))
+        self.gamma = nn.Parameter(torch.tensor(0.15))
 
         sx = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]).view(1, 1, 3, 3)
         self.register_buffer("sx", sx)
@@ -97,10 +97,13 @@ class CBCAS(nn.Module):
         fc = self.context(torch.cat((self.d2(x2), self.d3(x3), xi), 1))
 
         sb, sc = torch.softmax(torch.cat((
-            self.s_b(edge.mean(1, keepdim=True)), self.s_c(torch.cat((fc.mean(1, keepdim=True), fc.amax(1, keepdim=True)), 1))), 1), 1).chunk(2, 1)
+            self.s_b(torch.cat((edge.mean(1, keepdim=True), edge.amax(1, keepdim=True)), 1)), 
+            self.s_c(torch.cat((fc.mean(1, keepdim=True), fc.amax(1, keepdim=True)), 1))), 1), 1).chunk(2, 1)
 
-        zb = (edge * sb).sum((2, 3)) / (sb.sum((2, 3)) + 1e-6)
-        zc = fc.mean((2, 3))
+        # zb = (edge * sb).sum((2, 3)) / (sb.sum((2, 3)) + 1e-6) cũ 
+        zb = (fb.abs() * sb).sum((2, 3)) / (sb.sum((2, 3)) + 1e-6)
+        # zc = fc.mean((2, 3)) cũ
+        zc = (fc.abs() * sc).sum((2, 3)) / (sc.sum((2, 3)) + 1e-6)
         ab, ac = torch.softmax(
             self.channel(self.norm(torch.stack((zb, zc), 1))), 1
         ).unbind(1)
@@ -140,7 +143,7 @@ class WaveletDownsample(nn.Module):
         self.ll_dwconv = nn.Sequential(
             nn.Conv2d(
                 in_channels, in_channels,
-                5, padding=2, groups=in_channels, bias=False
+                3, padding=1, groups=in_channels, bias=False
             ),
             nn.BatchNorm2d(in_channels),
         )
