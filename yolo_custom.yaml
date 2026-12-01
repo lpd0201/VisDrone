@@ -36,15 +36,15 @@ head:
   - [-1, 2, C3k2, [256, false, 0.25]]     # 18: top-down P2, 160x160
 
   # P2 detection feature and bottom-up path
-  - [-1, 1, CBCAS, [256, 0.5]]            # 19: P2 output feature
+  - [-1, 1, CBCAS, [256, 0.75]]            # 19: P2 output feature
   - [18, 1, WaveletDownsample, [512, 0.5, true, 0.1, true]]                # 20: downsample P2 160 -> 80
   - [[-1, 15], 1, Concat, [1]]            # 21: fuse with top-down P3
   - [-1, 2, C3k2, [512, false, 0.25]]     # 22: bottom-up P3, 80x80
-  - [-1, 1, CBCAS, [512, 0.5]]            # 23: P3 output feature
+  - [-1, 1, CBCAS, [512, 0.75]]            # 23: P3 output feature
   - [22, 1, WaveletDownsample, [512, 0.5, true, 0.1, true]]                # 24: downsample P3 80 -> 40
   - [[-1, 12], 1, Concat, [1]]            # 25: fuse with top-down P4
   - [-1, 2, C3k2, [512, true]]             # 26: bottom-up P4, 40x40
-  - [-1, 1, CBCAS, [512, 0.5]]            # 27: P4 output feature
+  - [-1, 1, CBCAS, [512, 0.75]]            # 27: P4 output feature
 
   - [[19, 23, 27], 1, Detect, [nc]]       # 28: Detect(P2, P3, P4)
 
